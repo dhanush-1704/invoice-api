@@ -20,12 +20,25 @@ class Request(BaseModel):
     invoice_text: str
 
 
-def extract_money(text):
-    if text is None:
-        return None
-    text = text.replace(",", "")
-    m = re.search(r"([0-9]+(?:\.[0-9]+)?)", text)
-    return float(m.group(1)) if m else None
+def extract_first(patterns, text):
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def extract_amount(patterns, text):
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            value = match.group(1)
+            value = value.replace(",", "").replace(" ", "")
+            try:
+                return float(value)
+            except:
+                pass
+    return None
 
 
 @app.get("/")
@@ -35,66 +48,66 @@ def home():
 
 @app.post("/extract")
 def extract(req: Request):
-    txt = req.invoice_text
 
-    invoice_no = None
-    vendor = None
-    amount = None
-    tax = None
-    currency = None
+    text = req.invoice_text
+
+    invoice_no = extract_first([
+        r"Invoice\s*(?:No|Number|#|ID)\s*:?\s*([^\n]+)",
+        r"Inv\s*No\s*:?\s*([^\n]+)",
+        r"Invoice#\s*:?\s*([^\n]+)",
+    ], text)
+
+    vendor = extract_first([
+        r"Vendor\s*:?\s*([^\n]+)",
+        r"Vendor\s*Name\s*:?\s*([^\n]+)",
+        r"Supplier\s*:?\s*([^\n]+)",
+        r"Seller\s*:?\s*([^\n]+)",
+        r"Company\s*:?\s*([^\n]+)",
+        r"Merchant\s*:?\s*([^\n]+)",
+        r"Sold\s*By\s*:?\s*([^\n]+)",
+        r"Bill\s*From\s*:?\s*([^\n]+)",
+        r"From\s*:?\s*([^\n]+)",
+    ], text)
+
+    raw_date = extract_first([
+        r"Date\s*:?\s*([^\n]+)",
+        r"Invoice\s*Date\s*:?\s*([^\n]+)",
+        r"Issue\s*Date\s*:?\s*([^\n]+)",
+    ], text)
+
     date = None
-
-    patterns = [
-        r"Invoice\s*(?:No|#)\s*[:]\s*([^\n]+)",
-        r"Invoice\s*#\s*:\s*([^\n]+)",
-    ]
-
-    for p in patterns:
-        m = re.search(p, txt, re.I)
-        if m:
-            invoice_no = m.group(1).strip()
-            break
-
-    vendor_patterns = [
-        r"Vendor\s*:\s*([^\n]+)",
-        r"Seller\s*:\s*([^\n]+)",
-    ]
-
-    for p in vendor_patterns:
-        m = re.search(p, txt, re.I)
-        if m:
-            vendor = m.group(1).strip()
-            break
-
-    m = re.search(r"Date\s*:\s*([^\n]+)", txt, re.I)
-    if m:
+    if raw_date:
         try:
-            date = parse(m.group(1)).date().isoformat()
-        except Exception:
+            date = parse(raw_date, dayfirst=True).date().isoformat()
+        except:
             pass
 
-    subtotal = re.search(
-        r"Subtotal.*?(Rs\.?|INR|USD)?\s*([0-9,]+\.\d+)",
-        txt,
-        re.I,
-    )
+    amount = extract_amount([
+        r"Subtotal.*?([0-9,]+\.\d{2})",
+        r"Sub\s*Total.*?([0-9,]+\.\d{2})",
+        r"Amount\s*Before\s*Tax.*?([0-9,]+\.\d{2})",
+        r"Net\s*Amount.*?([0-9,]+\.\d{2})",
+    ], text)
 
-    if subtotal:
-        amount = float(subtotal.group(2).replace(",", ""))
+    tax = extract_amount([
+        r"GST.*?([0-9,]+\.\d{2})",
+        r"VAT.*?([0-9,]+\.\d{2})",
+        r"Tax.*?([0-9,]+\.\d{2})",
+        r"CGST.*?([0-9,]+\.\d{2})",
+        r"SGST.*?([0-9,]+\.\d{2})",
+        r"IGST.*?([0-9,]+\.\d{2})",
+    ], text)
 
-    tax_match = re.search(
-        r"(GST|VAT).*?(Rs\.?|INR|USD)?\s*([0-9,]+\.\d+)",
-        txt,
-        re.I,
-    )
+    currency = None
 
-    if tax_match:
-        tax = float(tax_match.group(3).replace(",", ""))
-
-    if "USD" in txt.upper():
-        currency = "USD"
-    elif "INR" in txt.upper() or "RS" in txt.upper():
+    if re.search(r"\bINR\b|Rs\.?|₹", text, re.IGNORECASE):
         currency = "INR"
+    elif re.search(r"\bUSD\b|\$", text, re.IGNORECASE):
+        currency = "USD"
+    elif re.search(r"\bEUR\b|€", text, re.IGNORECASE):
+        currency = "EUR"
+    elif re.search(r"\bGBP\b|£", text, re.IGNORECASE):
+        currency = "GBP"
 
     return {
         "invoice_no": invoice_no,
