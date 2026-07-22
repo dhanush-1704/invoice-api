@@ -1,10 +1,16 @@
-import re
+import json
+import os
+
 from dateutil.parser import parse
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from google import genai
 from pydantic import BaseModel
 
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
 app = FastAPI()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,42 +24,6 @@ class Request(BaseModel):
     invoice_text: str
 
 
-def extract_first(patterns, text):
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
-        if match:
-            return match.group(1).strip()
-    return None
-
-
-def extract_amount(patterns, text):
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            value = match.group(1)
-            value = value.replace(",", "").replace(" ", "")
-            try:
-                return float(value)
-            except:
-                pass
-    return None
-
-
-def extract_amount_sum(patterns, text):
-    """Sum all matches across all patterns (used for tax lines like CGST+SGST+IGST)."""
-    total = 0.0
-    found = False
-    for pattern in patterns:
-        for match in re.finditer(pattern, text, re.IGNORECASE):
-            value = match.group(1).replace(",", "").replace(" ", "")
-            try:
-                total += float(value)
-                found = True
-            except:
-                pass
-    return round(total, 2) if found else None
-
-
 @app.get("/")
 def home():
     return {"status": "running"}
@@ -61,84 +31,92 @@ def home():
 
 @app.post("/extract")
 def extract(req: Request):
-    text = req.invoice_text
 
-    invoice_no = extract_first([
-        r"Invoice\s*(?:No|Number|#|ID)\s*:?\s*([^\n]+)",
-        r"Inv\s*No\s*:?\s*([^\n]+)",
-        r"Invoice#\s*:?\s*([^\n]+)",
-    ], text)
+    prompt = f"""
+You are an invoice information extraction engine.
 
-    vendor = extract_first([
-        r"Bill\s*From\s*:?\s*([^\n]+)",
-        r"Sold\s*By\s*:?\s*([^\n]+)",
-        r"Vendor\s*Name\s*:?\s*([^\n]+)",
-        r"Vendor\s*:?\s*([^\n]+)",
-        r"Supplier\s*:?\s*([^\n]+)",
-        r"Seller\s*:?\s*([^\n]+)",
-        r"Company\s*:?\s*([^\n]+)",
-        r"Merchant\s*:?\s*([^\n]+)",
-        r"From\s*:?\s*([^\n]+)",
-    ], text)
+Extract ONLY these fields.
 
-    raw_date = extract_first([
-        r"Invoice\s*Date\s*:?\s*([^\n]+)",
-        r"Issue\s*Date\s*:?\s*([^\n]+)",
-        r"Date\s*:?\s*([^\n]+)",
-    ], text)
+Return ONLY valid JSON.
 
-    date = None
-    if raw_date:
-        try:
-            # Default to month-first (MM/DD/YYYY) parsing. dateutil still
-            # correctly resolves unambiguous dates (e.g. day > 12)
-            # regardless of this flag, so this only changes behavior for
-            # genuinely ambiguous numeric dates.
-            date = parse(raw_date, dayfirst=False).date().isoformat()
-        except Exception:
-            pass
+Schema:
 
-    currency_symbol_pattern = r"(?:USD|INR|EUR|GBP|Rs\.?|₹|\$|€|£)?"
+{{
+  "invoice_no": string|null,
+  "date": string|null,
+  "vendor": string|null,
+  "amount": number|null,
+  "tax": number|null,
+  "currency": string|null
+}}
 
-    amount = extract_amount([
-        rf"Sub\s*Total\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        rf"Subtotal\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        rf"Amount\s*Before\s*Tax\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        rf"Net\s*Amount\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-    ], text)
+Rules:
 
-    # Try summing split tax lines first (CGST + SGST + IGST), since many
-    # Indian invoices list these as separate line items rather than a
-    # single combined "Tax" figure.
-    tax = extract_amount_sum([
-        rf"CGST\s*(?:@?\s*[\d.]+%)?\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        rf"SGST\s*(?:@?\s*[\d.]+%)?\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        rf"IGST\s*(?:@?\s*[\d.]+%)?\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-    ], text)
+- invoice_no = invoice number
+- vendor = seller/vendor/company name
+- amount = subtotal BEFORE tax
+- tax = ONLY tax amount
+- currency = ISO code such as INR USD EUR GBP
+- date MUST be YYYY-MM-DD
+- If date is not already ISO convert it.
+- If a field is missing return null.
+- Do NOT include explanations.
+- Do NOT wrap JSON inside markdown.
 
-    # Fall back to a single generic tax/VAT/GST line if no split tax found.
-    if tax is None:
-        tax = extract_amount([
-            rf"GST\s*(?:@?\s*[\d.]+%)?\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-            rf"VAT\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-            rf"Tax\s*:?\s*{currency_symbol_pattern}\s*([0-9,]+\.\d{{2}})",
-        ], text)
+Invoice:
 
-    currency = None
-    if re.search(r"\bINR\b|Rs\.?|₹", text, re.IGNORECASE):
-        currency = "INR"
-    elif re.search(r"\bUSD\b|\$", text, re.IGNORECASE):
-        currency = "USD"
-    elif re.search(r"\bEUR\b|€", text, re.IGNORECASE):
-        currency = "EUR"
-    elif re.search(r"\bGBP\b|£", text, re.IGNORECASE):
-        currency = "GBP"
+{req.invoice_text}
+"""
 
-    return {
-        "invoice_no": invoice_no,
-        "date": date,
-        "vendor": vendor,
-        "amount": amount,
-        "tax": tax,
-        "currency": currency,
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
+
+    text = response.text.strip()
+
+    # Remove markdown if Gemini adds it
+    text = text.replace("```json", "").replace("```", "").strip()
+
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = {
+            "invoice_no": None,
+            "date": None,
+            "vendor": None,
+            "amount": None,
+            "tax": None,
+            "currency": None,
+        }
+
+    # Ensure all keys exist
+    result = {
+        "invoice_no": data.get("invoice_no"),
+        "date": data.get("date"),
+        "vendor": data.get("vendor"),
+        "amount": data.get("amount"),
+        "tax": data.get("tax"),
+        "currency": data.get("currency"),
     }
+
+    # Normalize date
+    if result["date"]:
+        try:
+            result["date"] = parse(str(result["date"])).date().isoformat()
+        except Exception:
+            result["date"] = None
+
+    # Normalize numeric fields
+    for field in ["amount", "tax"]:
+        if result[field] is not None:
+            try:
+                result[field] = float(result[field])
+            except Exception:
+                result[field] = None
+
+    # Normalize currency
+    if result["currency"]:
+        result["currency"] = str(result["currency"]).upper()
+
+    return result
